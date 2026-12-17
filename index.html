@@ -1,0 +1,1048 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <!-- iPhone 加入主畫面後的真全螢幕設定 -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#000000" />
+  <title></title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      overflow: hidden;
+      touch-action: manipulation;
+    }
+
+    /* iPhone Safari 沉浸模式：撐開 1px 以收合網址列 */
+    html.ios-immersive,
+    html.ios-immersive body {
+      height: calc(100lvh + 1px);
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      cursor: default;
+    }
+
+    #fileInput {
+      position: fixed;
+      top: -9999px;
+      left: -9999px;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #toast {
+      position: fixed;
+      left: 50%;
+      bottom: max(28px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      max-width: 88vw;
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(28, 28, 30, 0.9);
+      color: rgba(255, 255, 255, 0.78);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      text-align: center;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      z-index: 9999;
+    }
+
+    #toast.show {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <input
+    id="fileInput"
+    type="file"
+    accept=".html,.htm,.zip,text/html,application/zip,application/x-zip-compressed"
+  />
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      const stage = document.getElementById('stage');
+      const fileInput = document.getElementById('fileInput');
+      const toastEl = document.getElementById('toast');
+
+      const LONG_PRESS_MS = 550;
+      const MOVE_THRESHOLD = 15;
+
+      let pressTimer = null;
+      let startX = 0;
+      let startY = 0;
+      let pressStartTime = 0;
+      let longPressTriggered = false;
+      let suppressNextClick = false;
+      let fullscreenHandledThisPress = false;
+      let toastTimer = null;
+      let isIosImmersive = false;
+
+      const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches ||
+        window.navigator.standalone === true;
+
+      function showToast(msg, duration = 2600) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toastEl.classList.remove('show');
+        }, duration);
+      }
+
+      // ==========================================
+      // 1. 全螢幕切換（含 iPhone 支援方案）
+      // ==========================================
+      async function toggleFullscreen() {
+        const docEl = document.documentElement;
+        const reqFs =
+          docEl.requestFullscreen ||
+          docEl.webkitRequestFullscreen ||
+          docEl.mozRequestFullScreen ||
+          docEl.msRequestFullscreen;
+
+        const exitFs =
+          document.exitFullscreen ||
+          document.webkitExitFullscreen ||
+          document.mozCancelFullScreen ||
+          document.msExitFullscreen;
+
+        if (reqFs) {
+          try {
+            if (
+              document.fullscreenElement ||
+              document.webkitFullscreenElement ||
+              document.mozFullScreenElement ||
+              document.msFullscreenElement
+            ) {
+              await exitFs.call(document);
+            } else {
+              await reqFs.call(docEl, { navigationUI: 'hide' });
+            }
+            if (navigator.vibrate) navigator.vibrate(25);
+            return true;
+          } catch (_) {
+            if (!isIOS) return false;
+          }
+        }
+
+        if (isIOS) {
+          if (isStandalone) {
+            showToast('目前已在 iPhone 主畫面全螢幕模式');
+            return true;
+          }
+          isIosImmersive = !isIosImmersive;
+          document.documentElement.classList.toggle('ios-immersive', isIosImmersive);
+          if (isIosImmersive) {
+            setTimeout(() => window.scrollTo(0, 1), 60);
+            showToast('已啟用 iPhone 沉浸模式（若要完全隱藏網址列，請點分享 → 加入主畫面）', 3400);
+          } else {
+            window.scrollTo(0, 0);
+            showToast('已退出沉浸模式', 1600);
+          }
+          return true;
+        }
+
+        return false;
+      }
+
+      // ==========================================
+      // 2. 長按 vs 點擊手勢辨識
+      // ==========================================
+      function clearPressTimer() {
+        if (pressTimer) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      }
+
+      function onPressStart(x, y) {
+        clearPressTimer();
+        startX = x;
+        startY = y;
+        pressStartTime = Date.now();
+        longPressTriggered = false;
+        fullscreenHandledThisPress = false;
+
+        pressTimer = setTimeout(async () => {
+          longPressTriggered = true;
+          suppressNextClick = true;
+          fullscreenHandledThisPress = await toggleFullscreen();
+        }, LONG_PRESS_MS);
+      }
+
+      function onPressMove(x, y) {
+        if (!pressTimer) return;
+        if (Math.hypot(x - startX, y - startY) > MOVE_THRESHOLD) {
+          clearPressTimer();
+        }
+      }
+
+      function onPressEnd() {
+        clearPressTimer();
+        const elapsed = Date.now() - pressStartTime;
+        if (longPressTriggered || elapsed >= LONG_PRESS_MS) {
+          suppressNextClick = true;
+          if (!fullscreenHandledThisPress) {
+            fullscreenHandledThisPress = true;
+            toggleFullscreen();
+          }
+          setTimeout(() => {
+            suppressNextClick = false;
+          }, 450);
+        }
+      }
+
+      function handleTouchStart(e) {
+        if (e.touches.length !== 1) {
+          clearPressTimer();
+          return;
+        }
+        const t = e.touches[0];
+        onPressStart(t.clientX, t.clientY);
+      }
+
+      function handleTouchMove(e) {
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        onPressMove(t.clientX, t.clientY);
+      }
+
+      function handleTouchEnd() { onPressEnd(); }
+      function handleMouseDown(e) { if (e.button === 0) onPressStart(e.clientX, e.clientY); }
+      function handleMouseMove(e) { onPressMove(e.clientX, e.clientY); }
+      function handleMouseUp() { onPressEnd(); }
+      function handleContextMenu(e) { e.preventDefault(); }
+
+      function handleStageClick() {
+        if (suppressNextClick || longPressTriggered) {
+          suppressNextClick = false;
+          longPressTriggered = false;
+          return;
+        }
+        fileInput.value = '';
+        fileInput.click();
+      }
+
+      function detachLauncherListeners() {
+        clearPressTimer();
+        clearTimeout(toastTimer);
+        stage.removeEventListener('touchstart', handleTouchStart);
+        stage.removeEventListener('touchmove', handleTouchMove);
+        stage.removeEventListener('touchend', handleTouchEnd);
+        stage.removeEventListener('touchcancel', handleTouchEnd);
+        stage.removeEventListener('mousedown', handleMouseDown);
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', handleMouseUp);
+        stage.removeEventListener('contextmenu', handleContextMenu);
+        stage.removeEventListener('click', handleStageClick);
+        fileInput.removeEventListener('change', handleFileChange);
+      }
+
+      stage.addEventListener('touchstart', handleTouchStart, { passive: true });
+      stage.addEventListener('touchmove', handleTouchMove, { passive: true });
+      stage.addEventListener('touchend', handleTouchEnd);
+      stage.addEventListener('touchcancel', handleTouchEnd);
+      stage.addEventListener('mousedown', handleMouseDown);
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+      stage.addEventListener('contextmenu', handleContextMenu);
+      stage.addEventListener('click', handleStageClick);
+      fileInput.addEventListener('change', handleFileChange);
+
+      // ==========================================
+      // 3. 原生零依賴 ZIP 解壓器（支援 Store / Deflate）
+      // ==========================================
+      const MIME_MAP = {
+        html: 'text/html; charset=utf-8',
+        htm: 'text/html; charset=utf-8',
+        css: 'text/css; charset=utf-8',
+        js: 'application/javascript; charset=utf-8',
+        mjs: 'application/javascript; charset=utf-8',
+        cjs: 'application/javascript; charset=utf-8',
+        json: 'application/json; charset=utf-8',
+        map: 'application/json; charset=utf-8',
+        svg: 'image/svg+xml',
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        webp: 'image/webp',
+        avif: 'image/avif',
+        ico: 'image/x-icon',
+        bmp: 'image/bmp',
+        woff: 'font/woff',
+        woff2: 'font/woff2',
+        ttf: 'font/ttf',
+        otf: 'font/otf',
+        eot: 'application/vnd.ms-fontobject',
+        mp3: 'audio/mpeg',
+        wav: 'audio/wav',
+        ogg: 'audio/ogg',
+        m4a: 'audio/mp4',
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        wasm: 'application/wasm',
+        xml: 'application/xml',
+        txt: 'text/plain; charset=utf-8',
+        md: 'text/plain; charset=utf-8',
+        csv: 'text/csv; charset=utf-8',
+        pdf: 'application/pdf'
+      };
+
+      function getMimeType(path) {
+        const ext = path.split('.').pop().toLowerCase();
+        return MIME_MAP[ext] || 'application/octet-stream';
+      }
+
+      async function inflateRaw(compressedBytes) {
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('瀏覽器版本過舊，不支援原生 ZIP 解壓（需 iOS 16.4+ 或現代瀏覽器）');
+        }
+        const stream = new Blob([compressedBytes])
+          .stream()
+          .pipeThrough(new DecompressionStream('deflate-raw'));
+        const buf = await new Response(stream).arrayBuffer();
+        return new Uint8Array(buf);
+      }
+
+      async function unzipFile(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        const view = new DataView(arrayBuffer);
+
+        const minOffset = Math.max(0, bytes.length - 65557);
+        let eocdOffset = -1;
+        for (let i = bytes.length - 22; i >= minOffset; i--) {
+          if (view.getUint32(i, true) === 0x06054b50) {
+            eocdOffset = i;
+            break;
+          }
+        }
+        if (eocdOffset === -1) {
+          throw new Error('找不到有效的 ZIP 目錄結構');
+        }
+
+        const totalEntries = view.getUint16(eocdOffset + 10, true);
+        const cdOffset = view.getUint32(eocdOffset + 16, true);
+        const utf8Decoder = new TextDecoder('utf-8');
+
+        const rawFiles = new Map();
+        let offset = cdOffset;
+
+        for (let i = 0; i < totalEntries; i++) {
+          if (view.getUint32(offset, true) !== 0x02014b50) {
+            throw new Error('ZIP Central Directory 格式損毀');
+          }
+
+          const method = view.getUint16(offset + 10, true);
+          const compressedSize = view.getUint32(offset + 20, true);
+          const nameLen = view.getUint16(offset + 28, true);
+          const extraLen = view.getUint16(offset + 30, true);
+          const commentLen = view.getUint16(offset + 32, true);
+          const localHeaderOffset = view.getUint32(offset + 42, true);
+
+          const nameBytes = bytes.subarray(offset + 46, offset + 46 + nameLen);
+          const rawName = utf8Decoder.decode(nameBytes).replace(/\\/g, '/').replace(/^\/+/, '');
+
+          offset += 46 + nameLen + extraLen + commentLen;
+
+          if (
+            !rawName ||
+            rawName.endsWith('/') ||
+            rawName.startsWith('__MACOSX/') ||
+            rawName.includes('/__MACOSX/') ||
+            rawName.split('/').pop().startsWith('._') ||
+            rawName.endsWith('/.DS_Store') ||
+            rawName === '.DS_Store'
+          ) {
+            continue;
+          }
+
+          if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+            continue;
+          }
+
+          const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+          const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+          const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+          const compressedData = bytes.subarray(dataStart, dataStart + compressedSize);
+
+          let content;
+          if (method === 0) {
+            content = compressedData.slice();
+          } else if (method === 8) {
+            content = await inflateRaw(compressedData);
+          } else {
+            throw new Error(`不支援的 ZIP 壓縮演算法 (${method})，請使用標準 ZIP 格式`);
+          }
+
+          rawFiles.set(rawName, content);
+        }
+
+        const allPaths = Array.from(rawFiles.keys());
+        if (allPaths.length > 0 && allPaths.every(p => p.includes('/'))) {
+          const firstSeg = allPaths[0].split('/')[0] + '/';
+          if (allPaths.every(p => p.startsWith(firstSeg))) {
+            const stripped = new Map();
+            for (const [k, v] of rawFiles.entries()) {
+              stripped.set(k.slice(firstSeg.length), v);
+            }
+            return stripped;
+          }
+        }
+
+        return rawFiles;
+      }
+
+      // ==========================================
+      // 4. 靜態路徑解析與重寫
+      // ==========================================
+      function normalizePath(baseFile, targetUrl) {
+        if (!targetUrl) return null;
+        const trimmed = targetUrl.trim().replace(/\\/g, '/');
+        if (
+          !trimmed ||
+          trimmed.startsWith('#') ||
+          trimmed.startsWith('data:') ||
+          trimmed.startsWith('blob:') ||
+          trimmed.startsWith('javascript:') ||
+          trimmed.startsWith('mailto:') ||
+          trimmed.startsWith('tel:') ||
+          /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+          trimmed.startsWith('//')
+        ) {
+          return null;
+        }
+
+        let clean = trimmed;
+        let hash = '';
+        const hashIdx = clean.indexOf('#');
+        if (hashIdx !== -1) {
+          hash = clean.slice(hashIdx);
+          clean = clean.slice(0, hashIdx);
+        }
+        const queryIdx = clean.indexOf('?');
+        if (queryIdx !== -1) {
+          clean = clean.slice(0, queryIdx);
+        }
+
+        try { clean = decodeURIComponent(clean); } catch (_) {}
+
+        let segments;
+        if (clean.startsWith('/')) {
+          segments = clean.slice(1).split('/');
+        } else {
+          const baseParts = baseFile.split('/');
+          baseParts.pop();
+          segments = baseParts.concat(clean.split('/'));
+        }
+
+        const resolved = [];
+        for (const seg of segments) {
+          if (!seg || seg === '.') continue;
+          if (seg === '..') resolved.pop();
+          else resolved.push(seg);
+        }
+
+        return { path: resolved.join('/'), hash };
+      }
+
+      function lookupAssetUrl(baseFile, rawUrl, urlMap) {
+        const res = normalizePath(baseFile, rawUrl);
+        if (!res) return null;
+        if (urlMap.has(res.path)) {
+          return urlMap.get(res.path) + res.hash;
+        }
+        return null;
+      }
+
+      function rewriteCssText(cssText, cssPath, urlMap) {
+        let out = cssText.replace(
+          /@import\s+(['"])([^'"]+)\1/g,
+          (match, quote, url) => {
+            const mapped = lookupAssetUrl(cssPath, url, urlMap);
+            return mapped ? `@import ${quote}${mapped}${quote}` : match;
+          }
+        );
+
+        out = out.replace(
+          /url\(\s*(['"]?)([^'")]+)\1\s*\)/g,
+          (match, quote, url) => {
+            const mapped = lookupAssetUrl(cssPath, url, urlMap);
+            return mapped ? `url("${mapped}")` : match;
+          }
+        );
+
+        return out;
+      }
+
+      function rewriteJsText(jsText, jsPath, urlMap) {
+        let out = jsText.replace(
+          /(\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?)(['"])([^'"]+)\2/g,
+          (match, prefix, quote, url) => {
+            const mapped = lookupAssetUrl(jsPath, url, urlMap);
+            return mapped ? `${prefix}${quote}${mapped}${quote}` : match;
+          }
+        );
+
+        out = out.replace(
+          /(\bimport\s*\(\s*)(['"])([^'"]+)\2(\s*\))/g,
+          (match, prefix, quote, url, suffix) => {
+            const mapped = lookupAssetUrl(jsPath, url, urlMap);
+            return mapped ? `${prefix}${quote}${mapped}${quote}${suffix}` : match;
+          }
+        );
+
+        return out;
+      }
+
+      // ==========================================
+      // 5. 執行期動態路徑攔截核心（將注入目標網頁最頂端）
+      // ==========================================
+      function vfsBootstrap(VFS) {
+        var hasOwn = Object.prototype.hasOwnProperty;
+        var BASE_HREF = '';
+        var ORIGIN_SLASH = '';
+        try {
+          BASE_HREF = new URL('./', location.href).href;
+          if (location.origin && location.origin !== 'null') {
+            ORIGIN_SLASH = location.origin + '/';
+          }
+        } catch (_) {}
+
+        function resolveVfs(base, input) {
+          if (input instanceof URL) input = input.href;
+          if (typeof input !== 'string') return null;
+          var u = input.trim().replace(/\\/g, '/');
+          if (
+            !u ||
+            u.startsWith('#') ||
+            u.startsWith('data:') ||
+            u.startsWith('blob:') ||
+            u.startsWith('javascript:') ||
+            u.startsWith('mailto:') ||
+            u.startsWith('tel:')
+          ) {
+            return null;
+          }
+
+          // 支援透過 new URL('./a.png', location.href) 或 new Request('a.png') 轉成的絕對網址
+          if (BASE_HREF && u.startsWith(BASE_HREF)) {
+            u = u.slice(BASE_HREF.length);
+          } else if (ORIGIN_SLASH && u.startsWith(ORIGIN_SLASH)) {
+            u = '/' + u.slice(ORIGIN_SLASH.length);
+          } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u) || u.startsWith('//')) {
+            return null;
+          }
+
+          var hashIdx = u.indexOf('#');
+          var hash = hashIdx !== -1 ? u.slice(hashIdx) : '';
+          if (hashIdx !== -1) u = u.slice(0, hashIdx);
+          var qIdx = u.indexOf('?');
+          if (qIdx !== -1) u = u.slice(0, qIdx);
+          try { u = decodeURIComponent(u); } catch (_) {}
+
+          var segs = u.startsWith('/')
+            ? u.slice(1).split('/')
+            : base.split('/').slice(0, -1).concat(u.split('/'));
+
+          var out = [];
+          for (var i = 0; i < segs.length; i++) {
+            if (!segs[i] || segs[i] === '.') continue;
+            if (segs[i] === '..') out.pop();
+            else out.push(segs[i]);
+          }
+          return { path: out.join('/'), hash: hash };
+        }
+
+        function mapAsset(rawUrl) {
+          if (rawUrl instanceof URL) rawUrl = rawUrl.href;
+          if (typeof rawUrl !== 'string') return rawUrl;
+          var r = resolveVfs(VFS.current, rawUrl);
+          if (r && hasOwn.call(VFS.assets, r.path)) {
+            return VFS.assets[r.path] + r.hash;
+          }
+          return rawUrl;
+        }
+
+        function mapSrcset(srcset) {
+          if (typeof srcset !== 'string') return srcset;
+          return srcset.split(',').map(function(part) {
+            var tokens = part.trim().split(/\s+/);
+            if (!tokens[0]) return part;
+            tokens[0] = mapAsset(tokens[0]);
+            return tokens.join(' ');
+          }).join(', ');
+        }
+
+        function mapCssUrls(cssStr) {
+          if (typeof cssStr !== 'string' || cssStr.indexOf('url(') === -1) return cssStr;
+          return cssStr.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, function(match, q, url) {
+            var mapped = mapAsset(url);
+            return mapped !== url ? 'url("' + mapped + '")' : match;
+          });
+        }
+
+        function patchProp(proto, prop, mapper) {
+          if (!proto) return;
+          var desc = Object.getOwnPropertyDescriptor(proto, prop);
+          if (!desc || !desc.set || !desc.configurable) return;
+          Object.defineProperty(proto, prop, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function(val) {
+              return desc.set.call(this, mapper(val));
+            }
+          });
+        }
+
+        // 5-1. 攔截常見 DOM 資源屬性寫入（img.src / audio.src / script.src / link.href 等）
+        patchProp(window.HTMLImageElement && HTMLImageElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLImageElement && HTMLImageElement.prototype, 'srcset', mapSrcset);
+        patchProp(window.HTMLMediaElement && HTMLMediaElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLVideoElement && HTMLVideoElement.prototype, 'poster', mapAsset);
+        patchProp(window.HTMLSourceElement && HTMLSourceElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLSourceElement && HTMLSourceElement.prototype, 'srcset', mapSrcset);
+        patchProp(window.HTMLScriptElement && HTMLScriptElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLLinkElement && HTMLLinkElement.prototype, 'href', mapAsset);
+        patchProp(window.HTMLIFrameElement && HTMLIFrameElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLEmbedElement && HTMLEmbedElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLObjectElement && HTMLObjectElement.prototype, 'data', mapAsset);
+        patchProp(window.HTMLTrackElement && HTMLTrackElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLInputElement && HTMLInputElement.prototype, 'src', mapAsset);
+
+        // 5-2. 攔截 new Audio(url)
+        if (window.Audio) {
+          var OrigAudio = window.Audio;
+          var PatchedAudio = function Audio(src) {
+            return src !== undefined ? new OrigAudio(mapAsset(src)) : new OrigAudio();
+          };
+          PatchedAudio.prototype = OrigAudio.prototype;
+          try { Object.setPrototypeOf(PatchedAudio, OrigAudio); } catch (_) {}
+          window.Audio = PatchedAudio;
+        }
+
+        // 5-3. 攔截 new Worker(url, options)
+        if (window.Worker) {
+          var OrigWorker = window.Worker;
+          var PatchedWorker = function Worker(scriptURL, options) {
+            return new OrigWorker(mapAsset(scriptURL), options);
+          };
+          PatchedWorker.prototype = OrigWorker.prototype;
+          try { Object.setPrototypeOf(PatchedWorker, OrigWorker); } catch (_) {}
+          window.Worker = PatchedWorker;
+        }
+
+        // 5-4. 攔截 setAttribute / setAttributeNS
+        var origSetAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function(name, value) {
+          if (typeof name === 'string' && typeof value === 'string') {
+            var lower = name.toLowerCase();
+            if (lower === 'src' || lower === 'poster' || lower === 'data' || lower === 'xlink:href') {
+              value = mapAsset(value);
+            } else if (lower === 'href') {
+              var isHtmlLink = false;
+              if (this.tagName === 'A') {
+                var r = resolveVfs(VFS.current, value);
+                if (r && hasOwn.call(VFS.htmls, r.path)) isHtmlLink = true;
+              }
+              if (!isHtmlLink) value = mapAsset(value);
+            } else if (lower === 'srcset') {
+              value = mapSrcset(value);
+            } else if (lower === 'style') {
+              value = mapCssUrls(value);
+            }
+          }
+          return origSetAttr.call(this, name, value);
+        };
+
+        var origSetAttrNS = Element.prototype.setAttributeNS;
+        if (origSetAttrNS) {
+          Element.prototype.setAttributeNS = function(ns, name, value) {
+            if (typeof name === 'string' && typeof value === 'string') {
+              var lower = name.toLowerCase();
+              if (lower === 'href' || lower === 'xlink:href') {
+                value = mapAsset(value);
+              }
+            }
+            return origSetAttrNS.call(this, ns, name, value);
+          };
+        }
+
+        // 5-5. 攔截動態 CSS（el.style.backgroundImage / setProperty / cssText / insertRule）
+        var cssProtos = [];
+        if (window.CSSStyleDeclaration && CSSStyleDeclaration.prototype) cssProtos.push(CSSStyleDeclaration.prototype);
+        if (window.CSS2Properties && CSS2Properties.prototype) cssProtos.push(CSS2Properties.prototype);
+        var styleProps = [
+          'background', 'backgroundImage', 'listStyleImage', 'cursor',
+          'maskImage', 'webkitMaskImage', 'borderImageSource', 'cssText'
+        ];
+        cssProtos.forEach(function(proto) {
+          if (proto.setProperty) {
+            var origSetProp = proto.setProperty;
+            proto.setProperty = function(prop, val, priority) {
+              if (typeof val === 'string' && val.indexOf('url(') !== -1) {
+                val = mapCssUrls(val);
+              }
+              return origSetProp.call(this, prop, val, priority);
+            };
+          }
+          styleProps.forEach(function(prop) {
+            patchProp(proto, prop, mapCssUrls);
+          });
+        });
+
+        if (window.CSSStyleSheet && CSSStyleSheet.prototype && CSSStyleSheet.prototype.insertRule) {
+          var origInsertRule = CSSStyleSheet.prototype.insertRule;
+          CSSStyleSheet.prototype.insertRule = function(rule, index) {
+            if (typeof rule === 'string' && rule.indexOf('url(') !== -1) {
+              rule = mapCssUrls(rule);
+            }
+            return origInsertRule.call(this, rule, index);
+          };
+        }
+
+        // 5-6. 攔截動態字串插入 HTML（innerHTML / insertAdjacentHTML）
+        function rewriteSubtree(root) {
+          var attrs = ['src', 'href', 'poster', 'data', 'xlink:href'];
+          var all = root.querySelectorAll('*');
+          for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            for (var j = 0; j < attrs.length; j++) {
+              var a = attrs[j];
+              var v = el.getAttribute(a);
+              if (!v) continue;
+              if (el.tagName === 'A' && a === 'href') {
+                var r = resolveVfs(VFS.current, v);
+                if (r && hasOwn.call(VFS.htmls, r.path)) continue;
+              }
+              var mapped = mapAsset(v);
+              if (mapped !== v) origSetAttr.call(el, a, mapped);
+            }
+            var ss = el.getAttribute('srcset');
+            if (ss) {
+              var mss = mapSrcset(ss);
+              if (mss !== ss) origSetAttr.call(el, 'srcset', mss);
+            }
+            var st = el.getAttribute('style');
+            if (st && st.indexOf('url(') !== -1) {
+              var mst = mapCssUrls(st);
+              if (mst !== st) origSetAttr.call(el, 'style', mst);
+            }
+            if (el.tagName === 'STYLE' && el.textContent && el.textContent.indexOf('url(') !== -1) {
+              el.textContent = mapCssUrls(el.textContent);
+            }
+          }
+        }
+
+        var rawTextTags = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, TITLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+        var innerHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+        if (innerHtmlDesc && innerHtmlDesc.set && innerHtmlDesc.configurable) {
+          Object.defineProperty(Element.prototype, 'innerHTML', {
+            configurable: true,
+            enumerable: innerHtmlDesc.enumerable,
+            get: innerHtmlDesc.get,
+            set: function(val) {
+              if (
+                typeof val === 'string' &&
+                val.indexOf('<') !== -1 &&
+                this instanceof HTMLElement &&
+                !rawTextTags[this.tagName]
+              ) {
+                var tpl = document.createElement('template');
+                innerHtmlDesc.set.call(tpl, val);
+                rewriteSubtree(tpl.content);
+                val = innerHtmlDesc.get.call(tpl);
+              }
+              return innerHtmlDesc.set.call(this, val);
+            }
+          });
+        }
+
+        var origInsertAdj = Element.prototype.insertAdjacentHTML;
+        if (origInsertAdj) {
+          Element.prototype.insertAdjacentHTML = function(position, text) {
+            if (
+              typeof text === 'string' &&
+              text.indexOf('<') !== -1 &&
+              this instanceof HTMLElement &&
+              innerHtmlDesc &&
+              innerHtmlDesc.set
+            ) {
+              var tpl = document.createElement('template');
+              innerHtmlDesc.set.call(tpl, text);
+              rewriteSubtree(tpl.content);
+              text = innerHtmlDesc.get.call(tpl);
+            }
+            return origInsertAdj.call(this, position, text);
+          };
+        }
+
+        // 5-7. 攔截 fetch 與 XMLHttpRequest
+        if (window.fetch) {
+          var origFetch = window.fetch.bind(window);
+          window.fetch = function(input, init) {
+            var urlStr = (typeof input === 'string' || input instanceof URL)
+              ? String(input)
+              : (input && input.url);
+            var mapped = mapAsset(urlStr);
+            if (mapped && mapped !== urlStr) {
+              if (typeof input === 'string' || input instanceof URL) {
+                return origFetch(mapped, init);
+              }
+              return origFetch(new Request(mapped, input), init);
+            }
+            return origFetch(input, init);
+          };
+        }
+
+        var origOpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function(method, url) {
+          if (typeof url === 'string' || url instanceof URL) {
+            arguments[1] = mapAsset(url);
+          }
+          return origOpen.apply(this, arguments);
+        };
+
+        // 5-8. 攔截壓縮檔內多頁 HTML 跳轉（並於新頁面自動重新注入動態攔截器）
+        document.addEventListener('click', function(e) {
+          var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+          if (!a) return;
+          var href = a.getAttribute('href');
+          var r = resolveVfs(VFS.current, href);
+          if (r && hasOwn.call(VFS.htmls, r.path)) {
+            e.preventDefault();
+            var nextVfs = { current: r.path, assets: VFS.assets, htmls: VFS.htmls };
+            var nextPayload = JSON.stringify(nextVfs).replace(/</g, '\\u003c');
+            var bootTag = '<script>(' + vfsBootstrap.toString() + ')(' + nextPayload + ');<' + '/script>';
+            var nextHtml = VFS.htmls[r.path];
+            if (/<head[^>]*>/i.test(nextHtml)) {
+              nextHtml = nextHtml.replace(/<head[^>]*>/i, '$&' + bootTag);
+            } else {
+              nextHtml = bootTag + nextHtml;
+            }
+            document.open();
+            document.write(nextHtml);
+            document.close();
+          }
+        }, true);
+      }
+
+      function createRuntimeBridgeScript(currentHtmlPath, assetObj, htmlObj) {
+        const payload = JSON.stringify({
+          current: currentHtmlPath,
+          assets: assetObj,
+          htmls: htmlObj
+        }).replace(/</g, '\\u003c');
+        return `(${vfsBootstrap.toString()})(${payload});`;
+      }
+
+      function rewriteHtmlDocument(htmlText, htmlPath, urlMap) {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(htmlText, 'text/html');
+
+        const attrTargets = [
+          ['[src]', 'src'],
+          ['[href]', 'href'],
+          ['[poster]', 'poster'],
+          ['[data]', 'data']
+        ];
+
+        for (const [selector, attr] of attrTargets) {
+          doc.querySelectorAll(selector).forEach(el => {
+            if (el.tagName === 'A' && attr === 'href') {
+              const res = normalizePath(htmlPath, el.getAttribute('href'));
+              if (res && /\.(html?|htm)$/i.test(res.path)) return;
+            }
+            const val = el.getAttribute(attr);
+            const mapped = lookupAssetUrl(htmlPath, val, urlMap);
+            if (mapped) el.setAttribute(attr, mapped);
+          });
+        }
+
+        doc.querySelectorAll('*').forEach(el => {
+          const xhref = el.getAttribute('xlink:href');
+          if (xhref) {
+            const mapped = lookupAssetUrl(htmlPath, xhref, urlMap);
+            if (mapped) el.setAttribute('xlink:href', mapped);
+          }
+        });
+
+        doc.querySelectorAll('[srcset]').forEach(el => {
+          const srcset = el.getAttribute('srcset');
+          if (!srcset) return;
+          const rewritten = srcset
+            .split(',')
+            .map(part => {
+              const tokens = part.trim().split(/\s+/);
+              if (!tokens[0]) return part;
+              const mapped = lookupAssetUrl(htmlPath, tokens[0], urlMap);
+              if (mapped) tokens[0] = mapped;
+              return tokens.join(' ');
+            })
+            .join(', ');
+          el.setAttribute('srcset', rewritten);
+        });
+
+        doc.querySelectorAll('[style]').forEach(el => {
+          const styleVal = el.getAttribute('style');
+          if (styleVal && styleVal.includes('url(')) {
+            el.setAttribute('style', rewriteCssText(styleVal, htmlPath, urlMap));
+          }
+        });
+
+        doc.querySelectorAll('style').forEach(styleEl => {
+          styleEl.textContent = rewriteCssText(styleEl.textContent || '', htmlPath, urlMap);
+        });
+
+        doc.querySelectorAll('script[type="module"]:not([src])').forEach(scriptEl => {
+          scriptEl.textContent = rewriteJsText(scriptEl.textContent || '', htmlPath, urlMap);
+        });
+
+        return doc;
+      }
+
+      async function buildFromZip(arrayBuffer) {
+        const files = await unzipFile(arrayBuffer);
+        if (files.size === 0) {
+          throw new Error('壓縮檔內沒有任何可用檔案');
+        }
+
+        const decoder = new TextDecoder('utf-8');
+        const urlMap = new Map();
+        const cssFiles = [];
+        const jsFiles = [];
+        const htmlFiles = [];
+
+        for (const [path, bytes] of files.entries()) {
+          const lower = path.toLowerCase();
+          if (lower.endsWith('.css')) cssFiles.push(path);
+          else if (lower.endsWith('.js') || lower.endsWith('.mjs')) jsFiles.push(path);
+          else if (lower.endsWith('.html') || lower.endsWith('.htm')) htmlFiles.push(path);
+
+          const blob = new Blob([bytes], { type: getMimeType(path) });
+          urlMap.set(path, URL.createObjectURL(blob));
+        }
+
+        if (htmlFiles.length === 0) {
+          throw new Error('壓縮檔內找不到 HTML 入口檔（如 index.html）');
+        }
+
+        htmlFiles.sort((a, b) => {
+          const aIsIndex = /(^|\/)index\.html?$/i.test(a) ? 0 : 1;
+          const bIsIndex = /(^|\/)index\.html?$/i.test(b) ? 0 : 1;
+          if (aIsIndex !== bIsIndex) return aIsIndex - bIsIndex;
+          return a.split('/').length - b.split('/').length || a.localeCompare(b);
+        });
+        const entryPath = htmlFiles[0];
+
+        for (let pass = 0; pass < 2; pass++) {
+          for (const cssPath of cssFiles) {
+            const text = decoder.decode(files.get(cssPath));
+            const rewritten = rewriteCssText(text, cssPath, urlMap);
+            urlMap.set(cssPath, URL.createObjectURL(new Blob([rewritten], { type: 'text/css; charset=utf-8' })));
+          }
+        }
+
+        for (let pass = 0; pass < 2; pass++) {
+          for (const jsPath of jsFiles) {
+            const text = decoder.decode(files.get(jsPath));
+            const rewritten = rewriteJsText(text, jsPath, urlMap);
+            urlMap.set(jsPath, URL.createObjectURL(new Blob([rewritten], { type: 'application/javascript; charset=utf-8' })));
+          }
+        }
+
+        const parsedDocs = new Map();
+        const finalHtmlObj = {};
+        for (const htmlPath of htmlFiles) {
+          const rawHtml = decoder.decode(files.get(htmlPath));
+          const doc = rewriteHtmlDocument(rawHtml, htmlPath, urlMap);
+          parsedDocs.set(htmlPath, doc);
+          const htmlStr = '<!DOCTYPE html>\n' + doc.documentElement.outerHTML;
+          finalHtmlObj[htmlPath] = htmlStr;
+          // 更新 HTML 本身的 Blob URL，使 <iframe> 載入內部頁面時也能正確讀取資源
+          urlMap.set(htmlPath, URL.createObjectURL(new Blob([htmlStr], { type: 'text/html; charset=utf-8' })));
+        }
+
+        const assetObj = Object.fromEntries(urlMap.entries());
+        const entryDoc = parsedDocs.get(entryPath);
+        const bridgeScript = entryDoc.createElement('script');
+        bridgeScript.textContent = createRuntimeBridgeScript(entryPath, assetObj, finalHtmlObj);
+        const head = entryDoc.head || entryDoc.documentElement;
+        head.insertBefore(bridgeScript, head.firstChild);
+
+        return '<!DOCTYPE html>\n' + entryDoc.documentElement.outerHTML;
+      }
+
+      // ==========================================
+      // 6. 替換當前整個網頁文件
+      // ==========================================
+      function replaceEntirePage(newHtml) {
+        detachLauncherListeners();
+        document.open();
+        document.write(newHtml);
+        document.close();
+      }
+
+      async function handleFileChange(e) {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+
+        try {
+          const nameLower = file.name.toLowerCase();
+          const buf = await file.arrayBuffer();
+          const headBytes = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+          const isZipSignature =
+            headBytes.length >= 4 &&
+            headBytes[0] === 0x50 &&
+            headBytes[1] === 0x4b &&
+            (headBytes[2] === 0x03 || headBytes[2] === 0x05);
+
+          if (nameLower.endsWith('.zip') || isZipSignature) {
+            const finalHtml = await buildFromZip(buf);
+            replaceEntirePage(finalHtml);
+          } else if (nameLower.endsWith('.html') || nameLower.endsWith('.htm') || file.type === 'text/html') {
+            const htmlText = new TextDecoder('utf-8').decode(buf);
+            replaceEntirePage(htmlText);
+          } else {
+            showToast('請選擇 .html 或 .zip 壓縮檔');
+          }
+        } catch (err) {
+          showToast('載入失敗：' + (err && err.message ? err.message : String(err)), 4000);
+        }
+      }
+    })();
+  </script>
+</body>
+</html>
