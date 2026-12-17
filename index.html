@@ -106,10 +106,10 @@
       let toastTimer = null;
       let isIosImmersive = false;
 
-      // 記憶使用者是否要求全螢幕（不受開啟檔案管理員強制退出影響）
-      let wantFullscreen = false;
-      let isFilePickerOpen = false;
-      let pickerResetTimer = null;
+      // 記錄使用者上傳前是否已長按啟用全螢幕
+      let wantedFullscreen = false;
+      let isPickingFile = false;
+      let pickingResetTimer = null;
 
       const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -126,7 +126,7 @@
       }
 
       // ==========================================
-      // 1. 全螢幕切換與狀態記憶（含 iPhone 支援）
+      // 1. 全螢幕切換與狀態追蹤（含 iPhone 支援）
       // ==========================================
       function isNativeFullscreen() {
         return !!(
@@ -137,92 +137,74 @@
         );
       }
 
-      function requestNativeFullscreen(targetEl) {
-        const el = targetEl || document.documentElement;
-        if (!el) return Promise.resolve(false);
+      async function requestNativeFullscreen(docEl) {
+        const reqFs =
+          docEl.requestFullscreen ||
+          docEl.webkitRequestFullscreen ||
+          docEl.mozRequestFullScreen ||
+          docEl.msRequestFullscreen;
+
+        if (!reqFs) return false;
+
         try {
-          let ret;
-          if (el.requestFullscreen) {
-            ret = el.requestFullscreen({ navigationUI: 'hide' });
-          } else if (el.webkitRequestFullscreen) {
-            ret = el.webkitRequestFullscreen();
-          } else if (el.mozRequestFullScreen) {
-            ret = el.mozRequestFullScreen();
-          } else if (el.msRequestFullscreen) {
-            ret = el.msRequestFullscreen();
+          if (reqFs === docEl.requestFullscreen) {
+            await reqFs.call(docEl, { navigationUI: 'hide' });
           } else {
-            return Promise.resolve(false);
+            await reqFs.call(docEl);
           }
-          if (ret && typeof ret.then === 'function') {
-            return ret.then(() => true, () => false);
-          }
-          return Promise.resolve(true);
+          return true;
         } catch (_) {
-          return Promise.resolve(false);
-        }
-      }
-
-      function exitNativeFullscreen() {
-        const exitFs =
-          document.exitFullscreen ||
-          document.webkitExitFullscreen ||
-          document.mozCancelFullScreen ||
-          document.msExitFullscreen;
-        if (!exitFs) return Promise.resolve(false);
-        try {
-          const ret = exitFs.call(document);
-          if (ret && typeof ret.then === 'function') {
-            return ret.then(() => true, () => false);
+          try {
+            await reqFs.call(docEl);
+            return true;
+          } catch (__) {
+            return false;
           }
-          return Promise.resolve(true);
-        } catch (_) {
-          return Promise.resolve(false);
-        }
-      }
-
-      function handleFullscreenChange() {
-        if (isNativeFullscreen()) {
-          wantFullscreen = true;
-        } else if (!isFilePickerOpen) {
-          // 只有非開啟檔案管理員時（例如手動按 Esc 退出），才清除全螢幕記憶
-          wantFullscreen = false;
         }
       }
 
       async function toggleFullscreen() {
         const docEl = document.documentElement;
-        const hasNativeFs = !!(
+        const hasReqFs = !!(
           docEl.requestFullscreen ||
           docEl.webkitRequestFullscreen ||
           docEl.mozRequestFullScreen ||
           docEl.msRequestFullscreen
         );
+        const exitFs =
+          document.exitFullscreen ||
+          document.webkitExitFullscreen ||
+          document.mozCancelFullScreen ||
+          document.msExitFullscreen;
 
-        if (hasNativeFs) {
-          if (isNativeFullscreen()) {
-            wantFullscreen = false;
-            await exitNativeFullscreen();
-            if (navigator.vibrate) navigator.vibrate(25);
-            return true;
-          } else {
-            const ok = await requestNativeFullscreen(docEl);
-            if (ok) {
-              wantFullscreen = true;
+        if (hasReqFs) {
+          try {
+            if (isNativeFullscreen()) {
+              await exitFs.call(document);
+              wantedFullscreen = false;
               if (navigator.vibrate) navigator.vibrate(25);
               return true;
+            } else {
+              const ok = await requestNativeFullscreen(docEl);
+              if (ok) {
+                wantedFullscreen = true;
+                if (navigator.vibrate) navigator.vibrate(25);
+                return true;
+              }
             }
+          } catch (_) {
             if (!isIOS) return false;
           }
         }
 
         if (isIOS) {
           if (isStandalone) {
-            wantFullscreen = true;
+            wantedFullscreen = true;
             showToast('目前已在 iPhone 主畫面全螢幕模式');
             return true;
           }
           isIosImmersive = !isIosImmersive;
-          wantFullscreen = isIosImmersive;
+          wantedFullscreen = isIosImmersive;
           document.documentElement.classList.toggle('ios-immersive', isIosImmersive);
           if (isIosImmersive) {
             setTimeout(() => window.scrollTo(0, 1), 60);
@@ -237,99 +219,19 @@
         return false;
       }
 
-      // 注入到新網頁的全螢幕自動恢復腳本
-      function fullscreenRestoreBootstrap(isIosMode) {
-        function isFs() {
-          return !!(
-            document.fullscreenElement ||
-            document.webkitFullscreenElement ||
-            document.mozFullScreenElement ||
-            document.msFullscreenElement
-          );
-        }
-
-        function tryEnterFs() {
-          if (isFs()) return Promise.resolve(true);
-          var el = document.documentElement;
-          if (!el) return Promise.resolve(false);
-          try {
-            var ret;
-            if (el.requestFullscreen) {
-              ret = el.requestFullscreen({ navigationUI: 'hide' });
-            } else if (el.webkitRequestFullscreen) {
-              ret = el.webkitRequestFullscreen();
-            } else if (el.mozRequestFullScreen) {
-              ret = el.mozRequestFullScreen();
-            } else if (el.msRequestFullscreen) {
-              ret = el.msRequestFullscreen();
-            } else {
-              return Promise.resolve(false);
-            }
-            if (ret && typeof ret.then === 'function') {
-              return ret.then(function() { return true; }, function() { return false; });
-            }
-            return Promise.resolve(true);
-          } catch (_) {
-            return Promise.resolve(false);
-          }
-        }
-
-        if (isIosMode) {
-          var nudge = function() {
-            try { window.scrollTo(0, 1); } catch (_) {}
-          };
-          if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', function() { setTimeout(nudge, 80); }, { once: true });
-          } else {
-            setTimeout(nudge, 80);
-          }
-          window.addEventListener('load', function() { setTimeout(nudge, 140); }, { once: true });
-          return;
-        }
-
-        var fallbackArmed = false;
-        function armFallback() {
-          if (fallbackArmed || isFs()) return;
-          fallbackArmed = true;
-          var onFirstGesture = function() {
-            cleanup();
-            tryEnterFs();
-          };
-          var cleanup = function() {
-            window.removeEventListener('pointerdown', onFirstGesture, true);
-            window.removeEventListener('touchstart', onFirstGesture, true);
-            window.removeEventListener('click', onFirstGesture, true);
-            window.removeEventListener('keydown', onFirstGesture, true);
-          };
-          window.addEventListener('pointerdown', onFirstGesture, true);
-          window.addEventListener('touchstart', onFirstGesture, true);
-          window.addEventListener('click', onFirstGesture, true);
-          window.addEventListener('keydown', onFirstGesture, true);
-        }
-
-        function attemptRestore() {
-          if (isFs()) return;
-          tryEnterFs().then(function(ok) {
-            if (!ok && !isFs()) armFallback();
-          });
-        }
-
-        // 立即嘗試（沿用檔案選擇的 user activation）
-        attemptRestore();
-        if (document.readyState === 'loading') {
-          document.addEventListener('DOMContentLoaded', attemptRestore, { once: true });
+      function handleFullscreenChange() {
+        // 若不是因為叫出系統檔案選擇器而被迫退出全螢幕（例如手動按 ESC），才取消記錄
+        if (!isPickingFile && !isNativeFullscreen()) {
+          wantedFullscreen = false;
         }
       }
 
-      function injectFullscreenRestore(htmlStr, isIosMode) {
-        const bootTag = '<script>(' + fullscreenRestoreBootstrap.toString() + ')(' + (isIosMode ? 'true' : 'false') + ');<' + '/script>';
-        if (/<head[^>]*>/i.test(htmlStr)) {
-          return htmlStr.replace(/<head[^>]*>/i, m => m + bootTag);
-        }
-        if (/<html[^>]*>/i.test(htmlStr)) {
-          return htmlStr.replace(/<html[^>]*>/i, m => m + bootTag);
-        }
-        return bootTag + htmlStr;
+      function handleWindowFocus() {
+        if (!isPickingFile) return;
+        clearTimeout(pickingResetTimer);
+        pickingResetTimer = setTimeout(() => {
+          isPickingFile = false;
+        }, 1200);
       }
 
       // ==========================================
@@ -400,24 +302,15 @@
       function handleMouseUp() { onPressEnd(); }
       function handleContextMenu(e) { e.preventDefault(); }
 
-      function schedulePickerReset() {
-        if (!isFilePickerOpen) return;
-        clearTimeout(pickerResetTimer);
-        // 預留緩衝時間讓行動裝置的 change 事件先觸發
-        pickerResetTimer = setTimeout(() => {
-          isFilePickerOpen = false;
-        }, 1000);
-      }
-
       function handleStageClick() {
         if (suppressNextClick || longPressTriggered) {
           suppressNextClick = false;
           longPressTriggered = false;
           return;
         }
-        // 開啟檔案管理員前標記狀態，避免系統自動跳出全螢幕時清掉 wantFullscreen
-        isFilePickerOpen = true;
-        clearTimeout(pickerResetTimer);
+        // 標記正在開啟檔案管理系統，避免系統視窗暫時中斷全螢幕時洗掉狀態
+        isPickingFile = true;
+        clearTimeout(pickingResetTimer);
         fileInput.value = '';
         fileInput.click();
       }
@@ -425,7 +318,7 @@
       function detachLauncherListeners() {
         clearPressTimer();
         clearTimeout(toastTimer);
-        clearTimeout(pickerResetTimer);
+        clearTimeout(pickingResetTimer);
         stage.removeEventListener('touchstart', handleTouchStart);
         stage.removeEventListener('touchmove', handleTouchMove);
         stage.removeEventListener('touchend', handleTouchEnd);
@@ -436,12 +329,9 @@
         stage.removeEventListener('contextmenu', handleContextMenu);
         stage.removeEventListener('click', handleStageClick);
         fileInput.removeEventListener('change', handleFileChange);
-        fileInput.removeEventListener('cancel', schedulePickerReset);
-        window.removeEventListener('focus', schedulePickerReset);
         document.removeEventListener('fullscreenchange', handleFullscreenChange);
         document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
-        document.removeEventListener('mozfullscreenchange', handleFullscreenChange);
-        document.removeEventListener('MSFullscreenChange', handleFullscreenChange);
+        window.removeEventListener('focus', handleWindowFocus);
       }
 
       stage.addEventListener('touchstart', handleTouchStart, { passive: true });
@@ -454,12 +344,9 @@
       stage.addEventListener('contextmenu', handleContextMenu);
       stage.addEventListener('click', handleStageClick);
       fileInput.addEventListener('change', handleFileChange);
-      fileInput.addEventListener('cancel', schedulePickerReset);
-      window.addEventListener('focus', schedulePickerReset);
       document.addEventListener('fullscreenchange', handleFullscreenChange);
       document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
-      document.addEventListener('mozfullscreenchange', handleFullscreenChange);
-      document.addEventListener('MSFullscreenChange', handleFullscreenChange);
+      window.addEventListener('focus', handleWindowFocus);
 
       // ==========================================
       // 3. 原生零依賴 ZIP 解壓器（支援 Store / Deflate）
@@ -708,7 +595,7 @@
       }
 
       // ==========================================
-      // 5. 執行期動態路徑攔截核心（將注入目標網頁最頂端）
+      // 5. 執行期動態路徑攔截核心
       // ==========================================
       function vfsBootstrap(VFS) {
         var hasOwn = Object.prototype.hasOwnProperty;
@@ -807,7 +694,6 @@
           });
         }
 
-        // 5-1. DOM 資源屬性攔截
         patchProp(window.HTMLImageElement && HTMLImageElement.prototype, 'src', mapAsset);
         patchProp(window.HTMLImageElement && HTMLImageElement.prototype, 'srcset', mapSrcset);
         patchProp(window.HTMLMediaElement && HTMLMediaElement.prototype, 'src', mapAsset);
@@ -822,7 +708,6 @@
         patchProp(window.HTMLTrackElement && HTMLTrackElement.prototype, 'src', mapAsset);
         patchProp(window.HTMLInputElement && HTMLInputElement.prototype, 'src', mapAsset);
 
-        // 5-2. new Audio(url)
         if (window.Audio) {
           var OrigAudio = window.Audio;
           var PatchedAudio = function Audio(src) {
@@ -833,7 +718,6 @@
           window.Audio = PatchedAudio;
         }
 
-        // 5-3. new Worker(url, options)
         if (window.Worker) {
           var OrigWorker = window.Worker;
           var PatchedWorker = function Worker(scriptURL, options) {
@@ -844,7 +728,6 @@
           window.Worker = PatchedWorker;
         }
 
-        // 5-4. setAttribute / setAttributeNS
         var origSetAttr = Element.prototype.setAttribute;
         Element.prototype.setAttribute = function(name, value) {
           if (typeof name === 'string' && typeof value === 'string') {
@@ -880,7 +763,6 @@
           };
         }
 
-        // 5-5. 動態樣式與 CSS 規則
         var cssProtos = [];
         if (window.CSSStyleDeclaration && CSSStyleDeclaration.prototype) cssProtos.push(CSSStyleDeclaration.prototype);
         if (window.CSS2Properties && CSS2Properties.prototype) cssProtos.push(CSS2Properties.prototype);
@@ -913,7 +795,6 @@
           };
         }
 
-        // 5-6. innerHTML / insertAdjacentHTML
         function rewriteSubtree(root) {
           var attrs = ['src', 'href', 'poster', 'data', 'xlink:href'];
           var all = root.querySelectorAll('*');
@@ -989,7 +870,6 @@
           };
         }
 
-        // 5-7. fetch 與 XMLHttpRequest
         if (window.fetch) {
           var origFetch = window.fetch.bind(window);
           window.fetch = function(input, init) {
@@ -1015,7 +895,6 @@
           return origOpen.apply(this, arguments);
         };
 
-        // 5-8. 壓縮檔內多頁 HTML 跳轉（若原先在全螢幕，跳轉後維持全螢幕）
         document.addEventListener('click', function(e) {
           var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
           if (!a) return;
@@ -1023,12 +902,6 @@
           var r = resolveVfs(VFS.current, href);
           if (r && hasOwn.call(VFS.htmls, r.path)) {
             e.preventDefault();
-            var wasFs = !!(
-              document.fullscreenElement ||
-              document.webkitFullscreenElement ||
-              document.mozFullScreenElement ||
-              document.msFullscreenElement
-            );
             var nextVfs = { current: r.path, assets: VFS.assets, htmls: VFS.htmls };
             var nextPayload = JSON.stringify(nextVfs).replace(/</g, '\\u003c');
             var bootTag = '<script>(' + vfsBootstrap.toString() + ')(' + nextPayload + ');<' + '/script>';
@@ -1041,15 +914,218 @@
             document.open();
             document.write(nextHtml);
             document.close();
-            if (wasFs) {
-              var el = document.documentElement;
-              try {
-                if (el.requestFullscreen) el.requestFullscreen({ navigationUI: 'hide' }).catch(function() {});
-                else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
-              } catch (_) {}
-            }
           }
         }, true);
+      }
+
+      // ==========================================
+      // 6. 全螢幕遺失黑幕恢復機制（注入至替換後網頁最頂端）
+      // ==========================================
+      function fsRestoreGuard() {
+        var isStandalone =
+          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+          window.navigator.standalone === true;
+        if (isStandalone) return;
+
+        var isIOS =
+          /iP(hone|ad|od)/.test(navigator.userAgent) ||
+          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+        function isNativeFs() {
+          return !!(
+            document.fullscreenElement ||
+            document.webkitFullscreenElement ||
+            document.mozFullScreenElement ||
+            document.msFullscreenElement
+          );
+        }
+
+        function hasNativeFsApi() {
+          var docEl = document.documentElement;
+          return !!(
+            docEl && (
+              docEl.requestFullscreen ||
+              docEl.webkitRequestFullscreen ||
+              docEl.mozRequestFullScreen ||
+              docEl.msRequestFullscreen
+            )
+          );
+        }
+
+        var done = false;
+        var cover = null;
+        var restoring = false;
+        var settleTimer = null;
+
+        function cleanupListeners() {
+          document.removeEventListener('fullscreenchange', onFsChange);
+          document.removeEventListener('webkitfullscreenchange', onFsChange);
+          window.removeEventListener('DOMContentLoaded', checkState);
+          window.removeEventListener('load', onPageLoad);
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+        }
+
+        function removeCover() {
+          if (cover && cover.parentNode) {
+            cover.parentNode.removeChild(cover);
+          }
+          cover = null;
+        }
+
+        function finish() {
+          done = true;
+          removeCover();
+          cleanupListeners();
+        }
+
+        function stopBubble(e) {
+          e.stopPropagation();
+        }
+
+        function tryEnterFullscreen() {
+          var docEl = document.documentElement;
+          var req =
+            docEl.requestFullscreen ||
+            docEl.webkitRequestFullscreen ||
+            docEl.mozRequestFullScreen ||
+            docEl.msRequestFullscreen;
+
+          if (req) {
+            try {
+              var ret = req === docEl.requestFullscreen
+                ? req.call(docEl, { navigationUI: 'hide' })
+                : req.call(docEl);
+              if (ret && typeof ret.then === 'function') {
+                return ret.then(function() { return true; }).catch(function() {
+                  try {
+                    var ret2 = req.call(docEl);
+                    if (ret2 && typeof ret2.then === 'function') {
+                      return ret2.then(function() { return true; }).catch(function() { return false; });
+                    }
+                    return true;
+                  } catch (_) {
+                    return false;
+                  }
+                });
+              }
+              return Promise.resolve(true);
+            } catch (_) {
+              return Promise.resolve(false);
+            }
+          }
+          return Promise.resolve(false);
+        }
+
+        function applyIosImmersiveNudge() {
+          try {
+            var docEl = document.documentElement;
+            var prevMinH = docEl.style.minHeight;
+            docEl.style.minHeight = 'calc(100lvh + 1px)';
+            setTimeout(function() {
+              window.scrollTo(0, 1);
+              setTimeout(function() {
+                docEl.style.minHeight = prevMinH;
+              }, 250);
+            }, 50);
+          } catch (_) {}
+        }
+
+        function onCoverClick(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          if (restoring) return;
+          restoring = true;
+
+          tryEnterFullscreen().then(function(ok) {
+            restoring = false;
+            if (ok || isNativeFs()) {
+              finish();
+            } else if (isIOS || !hasNativeFsApi()) {
+              applyIosImmersiveNudge();
+              finish();
+            }
+          });
+        }
+
+        function showCover() {
+          if (done || cover) return;
+          var el = document.createElement('fs-restore-cover');
+          var s = el.style;
+          s.setProperty('all', 'initial', 'important');
+          s.setProperty('position', 'fixed', 'important');
+          s.setProperty('top', '0', 'important');
+          s.setProperty('left', '0', 'important');
+          s.setProperty('right', '0', 'important');
+          s.setProperty('bottom', '0', 'important');
+          s.setProperty('width', '100vw', 'important');
+          s.setProperty('height', '100vh', 'important');
+          s.setProperty('height', '100dvh', 'important');
+          s.setProperty('background', '#000000', 'important');
+          s.setProperty('background-color', '#000000', 'important');
+          s.setProperty('z-index', '2147483647', 'important');
+          s.setProperty('display', 'block', 'important');
+          s.setProperty('opacity', '1', 'important');
+          s.setProperty('visibility', 'visible', 'important');
+          s.setProperty('pointer-events', 'auto', 'important');
+          s.setProperty('cursor', 'pointer', 'important');
+          s.setProperty('touch-action', 'manipulation', 'important');
+          s.setProperty('-webkit-tap-highlight-color', 'transparent', 'important');
+          s.setProperty('user-select', 'none', 'important');
+          s.setProperty('-webkit-user-select', 'none', 'important');
+
+          el.addEventListener('mousedown', stopBubble);
+          el.addEventListener('mouseup', stopBubble);
+          el.addEventListener('pointerdown', stopBubble);
+          el.addEventListener('pointerup', stopBubble);
+          el.addEventListener('touchstart', stopBubble, { passive: true });
+          el.addEventListener('touchend', stopBubble);
+          el.addEventListener('click', onCoverClick);
+
+          (document.documentElement || document.body).appendChild(el);
+          cover = el;
+        }
+
+        function checkState() {
+          if (done) return;
+          if (isNativeFs()) {
+            removeCover();
+          } else {
+            showCover();
+          }
+        }
+
+        function onFsChange() {
+          if (done) return;
+          if (isNativeFs()) {
+            finish();
+          } else {
+            showCover();
+          }
+        }
+
+        function onPageLoad() {
+          if (done) return;
+          checkState();
+          if (!cover && isNativeFs()) {
+            settleTimer = setTimeout(function() {
+              if (!done && !cover && isNativeFs()) {
+                finish();
+              }
+            }, 800);
+          }
+        }
+
+        document.addEventListener('fullscreenchange', onFsChange);
+        document.addEventListener('webkitfullscreenchange', onFsChange);
+        window.addEventListener('DOMContentLoaded', checkState);
+        window.addEventListener('load', onPageLoad);
+
+        // 在 body 渲染前立即檢查，若未全螢幕直接蓋上純黑畫面不閃現原內容
+        checkState();
       }
 
       function createRuntimeBridgeScript(currentHtmlPath, assetObj, htmlObj) {
@@ -1198,30 +1274,38 @@
       }
 
       // ==========================================
-      // 6. 替換當前整個網頁文件（並恢復全螢幕）
+      // 7. 替換當前整個網頁文件
       // ==========================================
-      function replaceEntirePage(newHtml, shouldRestoreFullscreen, restoreIosMode) {
+      function injectScriptIntoHtml(htmlStr, scriptCode) {
+        const safeCode = scriptCode.replace(/<\/script/gi, '<\\/script');
+        const tag = `<script>${safeCode}<\/script>`;
+        if (/<head[^>]*>/i.test(htmlStr)) {
+          return htmlStr.replace(/<head[^>]*>/i, m => m + tag);
+        }
+        if (/<html[^>]*>/i.test(htmlStr)) {
+          return htmlStr.replace(/<html[^>]*>/i, m => m + tag);
+        }
+        if (/<!DOCTYPE[^>]*>/i.test(htmlStr)) {
+          return htmlStr.replace(/<!DOCTYPE[^>]*>/i, m => m + tag);
+        }
+        return tag + htmlStr;
+      }
+
+      function replaceEntirePage(newHtml) {
+        const shouldGuardFs = wantedFullscreen;
         detachLauncherListeners();
 
-        const finalHtml = shouldRestoreFullscreen
-          ? injectFullscreenRestore(newHtml, restoreIosMode)
-          : newHtml;
+        let outputHtml = newHtml;
+        if (shouldGuardFs) {
+          outputHtml = injectScriptIntoHtml(outputHtml, `(${fsRestoreGuard.toString()})();`);
+        }
 
         document.open();
-        document.write(finalHtml);
+        document.write(outputHtml);
         document.close();
-
-        if (shouldRestoreFullscreen && !restoreIosMode && !isNativeFullscreen()) {
-          requestNativeFullscreen(document.documentElement);
-        }
       }
 
       async function handleFileChange(e) {
-        const shouldRestoreFullscreen = wantFullscreen;
-        const restoreIosMode = isIOS && isIosImmersive && !isStandalone;
-        clearTimeout(pickerResetTimer);
-        isFilePickerOpen = false;
-
         const file = e.target.files && e.target.files[0];
         if (!file) return;
 
@@ -1237,10 +1321,10 @@
 
           if (nameLower.endsWith('.zip') || isZipSignature) {
             const finalHtml = await buildFromZip(buf);
-            replaceEntirePage(finalHtml, shouldRestoreFullscreen, restoreIosMode);
+            replaceEntirePage(finalHtml);
           } else if (nameLower.endsWith('.html') || nameLower.endsWith('.htm') || file.type === 'text/html') {
             const htmlText = new TextDecoder('utf-8').decode(buf);
-            replaceEntirePage(htmlText, shouldRestoreFullscreen, restoreIosMode);
+            replaceEntirePage(htmlText);
           } else {
             showToast('請選擇 .html 或 .zip 壓縮檔');
           }
