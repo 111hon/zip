@@ -95,6 +95,8 @@
 
       const LONG_PRESS_MS = 550;
       const MOVE_THRESHOLD = 15;
+      const ERR_STORAGE_KEY = '__LAUNCHER_FS_ERROR_LOG__';
+      const ERR_WNAME_PREFIX = '__LAUNCHER_FS_ERR_V1__:';
 
       let pressTimer = null;
       let startX = 0;
@@ -111,6 +113,10 @@
       let isPickingFile = false;
       let pickingResetTimer = null;
 
+      // 重整後若瀏覽器擋下自動複製，暫存於此等待單擊補複製
+      let pendingCopyText = null;
+      let pendingCopyCount = 0;
+
       const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
       const isStandalone = window.matchMedia('(display-mode: standalone)').matches ||
@@ -124,6 +130,155 @@
           toastEl.classList.remove('show');
         }, duration);
       }
+
+      // ==========================================
+      // 0. 跨重整錯誤紀錄讀寫與剪貼簿複製
+      // ==========================================
+      function readStoredErrors() {
+        let raw = null;
+        try {
+          raw = sessionStorage.getItem(ERR_STORAGE_KEY);
+        } catch (_) {}
+
+        if (!raw && typeof window.name === 'string' && window.name.startsWith(ERR_WNAME_PREFIX)) {
+          raw = window.name.slice(ERR_WNAME_PREFIX.length);
+        }
+
+        if (!raw) return [];
+        try {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+          return [];
+        }
+      }
+
+      function writeStoredErrors(entries) {
+        const serialized = JSON.stringify(entries);
+        let saved = false;
+        try {
+          sessionStorage.setItem(ERR_STORAGE_KEY, serialized);
+          saved = true;
+        } catch (_) {}
+        if (!saved) {
+          try {
+            window.name = ERR_WNAME_PREFIX + serialized;
+          } catch (_) {}
+        }
+      }
+
+      function clearStoredErrors() {
+        try {
+          sessionStorage.removeItem(ERR_STORAGE_KEY);
+        } catch (_) {}
+        try {
+          if (typeof window.name === 'string' && window.name.startsWith(ERR_WNAME_PREFIX)) {
+            window.name = '';
+          }
+        } catch (_) {}
+      }
+
+      function recordLauncherError(type, message, detail) {
+        if (!wantedFullscreen) return;
+        const list = readStoredErrors();
+        const now = new Date();
+        const time = [
+          String(now.getHours()).padStart(2, '0'),
+          String(now.getMinutes()).padStart(2, '0'),
+          String(now.getSeconds()).padStart(2, '0')
+        ].join(':');
+        list.push({
+          time,
+          type,
+          message: String(message || ''),
+          detail: detail ? String(detail) : '',
+          count: 1
+        });
+        writeStoredErrors(list.slice(-200));
+      }
+
+      function formatErrorReport(entries) {
+        return entries.map((item, idx) => {
+          const repeat = item.count > 1 ? ` (重複 ${item.count} 次)` : '';
+          let line = `[${idx + 1}] ${item.time || ''} [${item.type || 'Error'}] ${item.message || ''}${repeat}`;
+          if (item.detail) {
+            line += `\n${item.detail}`;
+          }
+          return line;
+        }).join('\n\n');
+      }
+
+      function copyTextSync(text) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.cssText = [
+            'position:fixed',
+            'top:0',
+            'left:0',
+            'width:2em',
+            'height:2em',
+            'padding:0',
+            'border:none',
+            'outline:none',
+            'opacity:0',
+            'font-size:16px',
+            '-webkit-user-select:text !important',
+            'user-select:text !important'
+          ].join(';');
+          (document.body || document.documentElement).appendChild(ta);
+          ta.focus({ preventScroll: true });
+          ta.select();
+          ta.setSelectionRange(0, text.length);
+          const ok = document.execCommand('copy');
+          ta.remove();
+          return !!ok;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      async function copyTextInGesture(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch (_) {
+            return copyTextSync(text);
+          }
+        }
+        return copyTextSync(text);
+      }
+
+      // 頁面重新載入時，檢查上一次長按全螢幕執行期間是否收集到錯誤訊息
+      async function handleReloadErrorCopy() {
+        const entries = readStoredErrors();
+        if (!entries.length) return;
+
+        clearStoredErrors();
+        const report = formatErrorReport(entries);
+        const totalCount = entries.reduce((sum, e) => sum + (e.count || 1), 0);
+
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(report);
+            copied = true;
+          } catch (_) {}
+        }
+
+        if (copied) {
+          showToast(`已自動複製全部錯誤訊息（共 ${totalCount} 筆）`, 3200);
+        } else {
+          // 若瀏覽器政策（如 iPhone Safari）禁止重整無互動寫入剪貼簿，點擊任意處立即複製
+          pendingCopyText = report;
+          pendingCopyCount = totalCount;
+          showToast(`偵測到 ${totalCount} 筆錯誤，點擊任意處即可全部複製`, 4500);
+        }
+      }
+
+      handleReloadErrorCopy();
 
       // ==========================================
       // 1. 全螢幕切換與狀態追蹤（含 iPhone 支援）
@@ -220,7 +375,6 @@
       }
 
       function handleFullscreenChange() {
-        // 若不是因為叫出系統檔案選擇器而被迫退出全螢幕（例如手動按 ESC），才取消記錄
         if (!isPickingFile && !isNativeFullscreen()) {
           wantedFullscreen = false;
         }
@@ -302,13 +456,28 @@
       function handleMouseUp() { onPressEnd(); }
       function handleContextMenu(e) { e.preventDefault(); }
 
-      function handleStageClick() {
+      async function handleStageClick() {
         if (suppressNextClick || longPressTriggered) {
           suppressNextClick = false;
           longPressTriggered = false;
           return;
         }
-        // 標記正在開啟檔案管理系統，避免系統視窗暫時中斷全螢幕時洗掉狀態
+
+        // 若有重整後待複製的錯誤訊息，優先在此次點擊完成複製
+        if (pendingCopyText) {
+          const textToCopy = pendingCopyText;
+          const count = pendingCopyCount;
+          pendingCopyText = null;
+          pendingCopyCount = 0;
+          const ok = await copyTextInGesture(textToCopy);
+          if (ok) {
+            showToast(`已複製全部 ${count} 筆錯誤訊息（再點一次可選擇檔案）`, 2800);
+          } else {
+            showToast('剪貼簿複製失敗，請確認瀏覽器權限', 3000);
+          }
+          return;
+        }
+
         isPickingFile = true;
         clearTimeout(pickingResetTimer);
         fileInput.value = '';
@@ -905,11 +1074,15 @@
             var nextVfs = { current: r.path, assets: VFS.assets, htmls: VFS.htmls };
             var nextPayload = JSON.stringify(nextVfs).replace(/</g, '\\u003c');
             var bootTag = '<script>(' + vfsBootstrap.toString() + ')(' + nextPayload + ');<' + '/script>';
+            var errTag = '';
+            if (typeof window.__FS_ERR_REBUILD__ === 'function') {
+              errTag = '<script>' + window.__FS_ERR_REBUILD__() + '<' + '/script>';
+            }
             var nextHtml = VFS.htmls[r.path];
             if (/<head[^>]*>/i.test(nextHtml)) {
-              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + bootTag; });
+              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + bootTag; });
             } else {
-              nextHtml = bootTag + nextHtml;
+              nextHtml = errTag + bootTag + nextHtml;
             }
             document.open();
             document.write(nextHtml);
@@ -919,7 +1092,215 @@
       }
 
       // ==========================================
-      // 6. 全螢幕遺失黑幕恢復機制（注入至替換後網頁最頂端）
+      // 6. 全螢幕期間錯誤自動偵測與重整時複製（注入最頂端）
+      // ==========================================
+      function errorMonitorGuard(CFG) {
+        var STORAGE_KEY = CFG.storageKey;
+        var WNAME_PREFIX = CFG.wnamePrefix;
+        var BLOB_TO_PATH = CFG.blobToPath || {};
+        var MAX_ENTRIES = 200;
+
+        var blobUrls = Object.keys(BLOB_TO_PATH);
+        var entries = [];
+        var keyToIdx = Object.create(null);
+        var flushTimer = null;
+
+        function replaceBlobUrls(str) {
+          if (typeof str !== 'string' || !str || !blobUrls.length) return str;
+          var out = str;
+          for (var i = 0; i < blobUrls.length; i++) {
+            var b = blobUrls[i];
+            if (out.indexOf(b) !== -1) {
+              out = out.split(b).join(BLOB_TO_PATH[b]);
+            }
+          }
+          return out;
+        }
+
+        function formatArg(arg) {
+          if (arg instanceof Error) {
+            return replaceBlobUrls(arg.stack || (arg.name + ': ' + arg.message));
+          }
+          if (typeof arg === 'string') return replaceBlobUrls(arg);
+          if (typeof arg === 'undefined') return 'undefined';
+          if (arg === null) return 'null';
+          if (typeof arg === 'object') {
+            try {
+              return replaceBlobUrls(JSON.stringify(arg));
+            } catch (_) {
+              return replaceBlobUrls(String(arg));
+            }
+          }
+          return String(arg);
+        }
+
+        function loadExisting() {
+          var raw = null;
+          try { raw = sessionStorage.getItem(STORAGE_KEY); } catch (_) {}
+          if (!raw && typeof window.name === 'string' && window.name.indexOf(WNAME_PREFIX) === 0) {
+            raw = window.name.slice(WNAME_PREFIX.length);
+          }
+          if (!raw) return;
+          try {
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              entries = parsed;
+              for (var i = 0; i < entries.length; i++) {
+                var e = entries[i];
+                keyToIdx[(e.type || '') + '|' + (e.message || '') + '|' + (e.detail || '')] = i;
+              }
+            }
+          } catch (_) {}
+        }
+
+        function flushStorage() {
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          if (!entries.length) return;
+          var serialized = JSON.stringify(entries);
+          var saved = false;
+          try {
+            sessionStorage.setItem(STORAGE_KEY, serialized);
+            saved = true;
+          } catch (_) {}
+          if (!saved) {
+            try {
+              window.name = WNAME_PREFIX + serialized;
+            } catch (_) {}
+          }
+        }
+
+        function scheduleFlush() {
+          if (!flushTimer) {
+            flushTimer = setTimeout(flushStorage, 250);
+          }
+        }
+
+        function nowTime() {
+          var d = new Date();
+          return (
+            String(d.getHours()).padStart(2, '0') + ':' +
+            String(d.getMinutes()).padStart(2, '0') + ':' +
+            String(d.getSeconds()).padStart(2, '0')
+          );
+        }
+
+        function pushError(type, message, detail) {
+          var msg = replaceBlobUrls(String(message || 'Unknown error')).slice(0, 2000);
+          var det = detail ? replaceBlobUrls(String(detail)).slice(0, 4000) : '';
+          var key = type + '|' + msg + '|' + det;
+
+          if (keyToIdx[key] !== undefined) {
+            entries[keyToIdx[key]].count = (entries[keyToIdx[key]].count || 1) + 1;
+            scheduleFlush();
+            return;
+          }
+
+          if (entries.length >= MAX_ENTRIES) {
+            entries.shift();
+            keyToIdx = Object.create(null);
+            for (var i = 0; i < entries.length; i++) {
+              var it = entries[i];
+              keyToIdx[it.type + '|' + it.message + '|' + it.detail] = i;
+            }
+          }
+
+          keyToIdx[key] = entries.length;
+          entries.push({
+            time: nowTime(),
+            type: type,
+            message: msg,
+            detail: det,
+            count: 1
+          });
+          flushStorage();
+        }
+
+        function formatAll() {
+          return entries.map(function(item, idx) {
+            var repeat = item.count > 1 ? ' (重複 ' + item.count + ' 次)' : '';
+            var line = '[' + (idx + 1) + '] ' + item.time + ' [' + item.type + '] ' + item.message + repeat;
+            if (item.detail) line += '\n' + item.detail;
+            return line;
+          }).join('\n\n');
+        }
+
+        function attemptUnloadCopy() {
+          flushStorage();
+          if (!entries.length) return;
+          var report = formatAll();
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(report).catch(function() {});
+            }
+          } catch (_) {}
+          try {
+            var ta = document.createElement('textarea');
+            ta.value = report;
+            ta.setAttribute('readonly', '');
+            ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px;-webkit-user-select:text !important;user-select:text !important;';
+            (document.body || document.documentElement).appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, report.length);
+            document.execCommand('copy');
+            ta.remove();
+          } catch (_) {}
+        }
+
+        loadExisting();
+
+        // 供 ZIP 多頁跳轉時自動重新掛載同一套監控器
+        window.__FS_ERR_REBUILD__ = function() {
+          flushStorage();
+          return '(' + errorMonitorGuard.toString() + ')(' + JSON.stringify(CFG).replace(/</g, '\\u003c') + ');';
+        };
+
+        // 1. 偵測 JS 執行期錯誤與語法錯誤 + 資源載入失敗（capture 階段）
+        window.addEventListener('error', function(e) {
+          if (e && e.target && e.target !== window && e.target.nodeType === 1) {
+            var tag = e.target.tagName || 'ELEMENT';
+            var src = e.target.getAttribute('src') || e.target.getAttribute('href') || e.target.src || e.target.href || '';
+            pushError('Resource Error', '資源載入失敗: <' + tag + '> ' + src, '');
+            return;
+          }
+          var loc = '';
+          if (e && e.filename) {
+            loc = ' (at ' + replaceBlobUrls(e.filename) + ':' + (e.lineno || 0) + ':' + (e.colno || 0) + ')';
+          }
+          var stack = (e && e.error && e.error.stack) ? e.error.stack : '';
+          pushError('JS Error', (e && e.message ? e.message : 'Script error') + loc, stack);
+        }, true);
+
+        // 2. 偵測未處理的 Promise Rejection
+        window.addEventListener('unhandledrejection', function(e) {
+          var reason = e ? e.reason : 'Unknown rejection';
+          var msg = reason instanceof Error ? (reason.name + ': ' + reason.message) : formatArg(reason);
+          var stack = reason instanceof Error && reason.stack ? reason.stack : '';
+          pushError('Unhandled Rejection', msg, stack);
+        });
+
+        // 3. 偵測 console.error
+        if (window.console && typeof console.error === 'function') {
+          var origConsoleError = console.error.bind(console);
+          console.error = function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) {
+              parts.push(formatArg(arguments[i]));
+            }
+            pushError('console.error', parts.join(' '), '');
+            return origConsoleError.apply(console, arguments);
+          };
+        }
+
+        // 4. 在重整／離開頁面瞬間寫入並嘗試立即複製全部錯誤
+        window.addEventListener('beforeunload', attemptUnloadCopy);
+        window.addEventListener('pagehide', attemptUnloadCopy);
+      }
+
+      // ==========================================
+      // 7. 全螢幕遺失黑幕恢復機制
       // ==========================================
       function fsRestoreGuard() {
         var isStandalone =
@@ -1124,7 +1505,6 @@
         window.addEventListener('DOMContentLoaded', checkState);
         window.addEventListener('load', onPageLoad);
 
-        // 在 body 渲染前立即檢查，若未全螢幕直接蓋上純黑畫面不閃現原內容
         checkState();
       }
 
@@ -1264,17 +1644,25 @@
         }
 
         const assetObj = Object.fromEntries(urlMap.entries());
+        const blobToPath = {};
+        for (const [p, u] of urlMap.entries()) {
+          blobToPath[u] = p;
+        }
+
         const entryDoc = parsedDocs.get(entryPath);
         const bridgeScript = entryDoc.createElement('script');
         bridgeScript.textContent = createRuntimeBridgeScript(entryPath, assetObj, finalHtmlObj);
         const head = entryDoc.head || entryDoc.documentElement;
         head.insertBefore(bridgeScript, head.firstChild);
 
-        return '<!DOCTYPE html>\n' + entryDoc.documentElement.outerHTML;
+        return {
+          html: '<!DOCTYPE html>\n' + entryDoc.documentElement.outerHTML,
+          blobToPath
+        };
       }
 
       // ==========================================
-      // 7. 替換當前整個網頁文件
+      // 8. 替換當前整個網頁文件
       // ==========================================
       function injectScriptIntoHtml(htmlStr, scriptCode) {
         const safeCode = scriptCode.replace(/<\/script/gi, '<\\/script');
@@ -1291,13 +1679,24 @@
         return tag + htmlStr;
       }
 
-      function replaceEntirePage(newHtml) {
+      function replaceEntirePage(newHtml, blobToPath = {}) {
         const shouldGuardFs = wantedFullscreen;
         detachLauncherListeners();
 
         let outputHtml = newHtml;
         if (shouldGuardFs) {
-          outputHtml = injectScriptIntoHtml(outputHtml, `(${fsRestoreGuard.toString()})();`);
+          clearStoredErrors();
+          const errCfg = JSON.stringify({
+            storageKey: ERR_STORAGE_KEY,
+            wnamePrefix: ERR_WNAME_PREFIX,
+            blobToPath
+          }).replace(/</g, '\\u003c');
+
+          const combinedGuard =
+            `(${errorMonitorGuard.toString()})(${errCfg});\n` +
+            `(${fsRestoreGuard.toString()})();`;
+
+          outputHtml = injectScriptIntoHtml(outputHtml, combinedGuard);
         }
 
         document.open();
@@ -1320,16 +1719,20 @@
             (headBytes[2] === 0x03 || headBytes[2] === 0x05);
 
           if (nameLower.endsWith('.zip') || isZipSignature) {
-            const finalHtml = await buildFromZip(buf);
-            replaceEntirePage(finalHtml);
+            const built = await buildFromZip(buf);
+            replaceEntirePage(built.html, built.blobToPath);
           } else if (nameLower.endsWith('.html') || nameLower.endsWith('.htm') || file.type === 'text/html') {
             const htmlText = new TextDecoder('utf-8').decode(buf);
             replaceEntirePage(htmlText);
           } else {
-            showToast('請選擇 .html 或 .zip 壓縮檔');
+            const msg = '請選擇 .html 或 .zip 壓縮檔';
+            recordLauncherError('Launcher Error', msg);
+            showToast(msg);
           }
         } catch (err) {
-          showToast('載入失敗：' + (err && err.message ? err.message : String(err)), 4000);
+          const msg = '載入失敗：' + (err && err.message ? err.message : String(err));
+          recordLauncherError('Launcher Error', msg, err && err.stack ? err.stack : '');
+          showToast(msg, 4000);
         }
       }
     })();
